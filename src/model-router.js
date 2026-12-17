@@ -1,22 +1,20 @@
 // OpenCode Model Router (display ad) - per-agent primary/secondary/tertiary model routing
-// OpenCode Model Router faz-2 (question-aracili grafik secim akisi) — kilitli kararlar ozeti:
-//  1) Zincir girisi { providerID, id, variant? }; dedup anahtari providerID/id/variant — model adi tek basina yok.
-//  2) Ajan kesfi YALNIZCA `await ctx.agent.transform(draft => { listed = [...draft.list()]; })` capture kalibiyla
-//     (donus degeri liste sanilmaz; guard yoksa sessiz gec); elemanlar AgentV2Info objesi → `id` alani okunur,
-//     string gelirse aynen kabul. Siralama: bilinen grup sabit sirada
-//     (orchestrator, explorer, librarian, oracle, designer, fixer, observer, council/councillor),
-//     bilinmeyenler alfabetik "diger" kovasi.
-//  3) hasOhMy probe: ctx uzerinde oh-my izi veya config `agents` blogu varsa oh-my yolu, yoksa host yolu.
-//  4) `/model-router` komutu: `execute: async (invocation) => ...`; once `invocation?.sessionID` ile
-//     `ctx.session.prompt({ sessionID, text: TALIMAT })` (guard'li), prompt API yoksa eski fallback zinciri
-//     (append/say/message) ile talimati yazar. TALIMAT: agent `question` tool ile TEK modalda 4 soru sorar
-//     (ajan, primary, secondary, tertiary-atlanabilir); sonucu state dosyasina yazar; primary'yi HEMEN uygular;
-//     secondary/tertiary her zaman sadece state dosyasinda durur
-//     (retry steering sonraki fazda bu dosyayi okuyacak).
-//  5) retry hook (`await ctx.session.hook("retry", ...)`) faz-2'de de sadece loglar, event.decision'a DOKUNMAZ
-//     (steering sonraki faz). Katalog disi model/provider adi hardcode YOK; liste her zaman ctx'ten.
-//     `setup` async'tir (transform/hook `await` ile kurulur); dispose senkron kalir.
-// Sonraki adim: retry steering (switchModel + state dosyasi okuma).
+// OpenCode 2.6.x (V2 plugin API) uyumlu:
+//  1) Zincir girisi { providerID, id, variant? }; dedup anahtari providerID/id/variant.
+//  2) Ajan kesfi: ctx.agent.list() ({location,data}) -> id + model; list yoksa senkron transform capture.
+//     Elemanlar Agent.Info objesidir (id, model:{providerID,id,variant?}). Bilinen grup sabit sirada,
+//     bilinmeyenler alfabetik.
+//  3) Katalog: ctx.model.list() ({location,data}); ctx.catalog kaldirildi. Transform callback'leri SENKRON.
+//  4) hasOhMy: oh-my plugin'i ctx.plugin.list()'te aktif VEYA oh-my config dosyasi var.
+//  5) `/model-router` komutu: execute({sessionID,prompt,delivery}) -> ctx.session.prompt({sessionID,text,delivery})
+//     ile question akisi TALIMATI gonderilir; sonuc state dosyasina yazilir.
+//  6) Apply: oh-my varsa agents.<ajan>.model dizisi (oh-my failover'u icin) + host opencode.jsonc
+//     agents/agent model alanlari + runtime ctx.agent.transform ile TUM ajanlara (alt/gizli/custom dahil)
+//     primary model atanir.
+//  7) Fallback: oh-my plugin'i aktifse ve oh-my config'inde o ajan icin zincir varsa oh-my'nin kendi
+//     failover'u yonetir (router susar). Diger tum ajanlar icin router retry hook'u state zincirini okur,
+//     ctx.session.switchModel ile sirali modele gecirir ve event.decision = { retry: true, delay: 0 } yazar.
+//  Katalog disi model/provider adi hardcode YOK; liste her zaman ctx'ten. `setup` async, dispose senkron.
 
 // State dosyasi formati: { version: 1, updatedAt, chains: { <ajan>: {
 //   primary: { providerID, id, variant? }, secondary: { ... }, tertiary: { ... } | null } } }
@@ -37,6 +35,119 @@ const KNOWN_ORDER = [
 
 const STATE_PATH = "C:\\Users\\Hb\\.config\\opencode\\model-router.json";
 
+// OpenCode 2.6.x istemci/plugin API'leri listeleri { location, data: [...] } zarfinda dondurur;
+// duz dizi donduren eski mock/uyarlayicilar icin de calisir.
+const veriDizisi = (ham) =>
+  Array.isArray(ham) ? ham : ham != null && Array.isArray(ham.data) ? ham.data : [];
+
+// JSONC (yorum + sondaki virgul) -> JSON. String icerigine dokunmaz; parse edilemezse null.
+// oh-my-opencode-slim.jsonc gibi yorumlu config'leri okumak/yazmak icin kullanilir.
+const jsoncTemizle = (ham) => {
+  if (typeof ham !== "string") return "";
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < ham.length; i++) {
+    const c = ham[i];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === "/" && ham[i + 1] === "/") {
+      i += 2;
+      while (i < ham.length && ham[i] !== "\n" && ham[i] !== "\r") i++;
+      if (i < ham.length) out += ham[i];
+      continue;
+    }
+    if (c === "/" && ham[i + 1] === "*") {
+      i += 2;
+      while (i < ham.length && !(ham[i] === "*" && ham[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    out += c;
+  }
+  let out2 = "";
+  inStr = false;
+  esc = false;
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i];
+    if (inStr) {
+      out2 += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; out2 += c; continue; }
+    if (c === ",") {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === "}" || out[j] === "]") continue;
+    }
+    out2 += c;
+  }
+  return out2;
+};
+const jsoncCozumle = (ham) => {
+  try {
+    const j = JSON.parse(jsoncTemizle(ham));
+    return j != null && typeof j === "object" ? j : null;
+  } catch {
+    return null;
+  }
+};
+
+// Model listesi normalize: array ya da {data:[...]}; elemanlardan providerID + (id|modelID).
+const modelNormalize = (ham) => {
+  const dizi = veriDizisi(ham);
+  const out = [];
+  for (const m of dizi) {
+    try {
+      const pid = m?.providerID ?? m?.provider ?? null;
+      const mid = m?.id ?? m?.modelID ?? null;
+      if (typeof pid === "string" && pid.length > 0 && typeof mid === "string" && mid.length > 0) {
+        const rec = { providerID: pid, id: mid };
+        if (typeof m?.name === "string" && m.name.length > 0) rec.name = m.name;
+        // OpenCode seçici visible() kuralı için: release zamanı + enabled/status bayrakları.
+        try {
+          const rl = m?.time?.released ?? m?.released;
+          if (typeof rl === "number" && Number.isFinite(rl)) rec.released = rl;
+          else if (typeof rl === "string" && rl.length > 0) {
+            const t = Date.parse(rl);
+            if (Number.isFinite(t)) rec.released = t;
+          }
+        } catch {}
+        try { if (typeof m?.enabled === "boolean") rec.enabled = m.enabled; } catch {}
+        try { if (typeof m?.status === "string" && m.status.length > 0) rec.status = m.status; } catch {}
+        out.push(rec);
+      }
+    } catch {}
+  }
+  return out;
+};
+
+// Web sunucusu tum setup cagrilari arasinda PAYLASILIR (refcount) ve globalThis uzerinde
+// tutulur; boylece modul yeniden import edilse bile ayni kayit gorulur.
+// Neden: OpenCode plugini yeniden yuklerken yeni setup, eski instance dispose edilmeden
+// calisir. Tek-instance kodu EADDRINUSE alip sessizce vazgeciyor, ardindan eski instance
+// portu kapatiyor ve arayuz oluyordu (log: 463 basarili bind / 2494 EADDRINUSE).
+const PAYLASIM_ANAHTARI = Symbol.for("opencode.model-router.web-server");
+const PAYLASIM = (() => {
+  try {
+    if (globalThis[PAYLASIM_ANAHTARI] == null) {
+      globalThis[PAYLASIM_ANAHTARI] = { sunucu: null, baglanti: "", port: 0, sahip: 0, isleyiciler: [], logSatir: null };
+    }
+    return globalThis[PAYLASIM_ANAHTARI];
+  } catch {
+    return { sunucu: null, baglanti: "", port: 0, sahip: 0, isleyiciler: [], logSatir: null };
+  }
+})();
+
 async function setup(ctx) {
   console.log("[model-router] v2 setup invoked");
 
@@ -54,6 +165,15 @@ async function setup(ctx) {
       });
   };
 
+  // State yolu: sabit varsayilan; test override: MODEL_ROUTER_STATE_PATH.
+  const stateYolu = (() => {
+    try {
+      const p = process.env.MODEL_ROUTER_STATE_PATH;
+      if (typeof p === "string" && p.length > 0) return p;
+    } catch {}
+    return STATE_PATH;
+  })();
+
   // Karar 1 — zincir girisi { providerID, id, variant? }; dedup anahtari providerID/id/variant.
   const chainKey = (e) =>
     `${e?.providerID ?? ""}/${e?.id ?? ""}${e?.variant ? `#${e.variant}` : ""}`;
@@ -69,23 +189,35 @@ async function setup(ctx) {
     return out;
   };
 
-  // Karar 2 — ajan kesfi: `await ctx.agent.transform` + dis degiskene capture; guard yoksa sessiz gec.
-  const listAgents = async () => {
+  // Karar 2 — ajan kesfi: OpenCode 2.6.x `ctx.agent.list()` ({location,data}) birincil yol.
+  // Geriye uyum: list yoksa senkron transform capture (`draft.list()` dogrudan dizi doner).
+  const listAgentRecords = async () => {
     try {
-      if (typeof ctx.agent?.transform !== "function") return [];
-      let listed = [];
-      await ctx.agent.transform(async (draft) => {
-        const l = await draft.list();
-        listed = Array.isArray(l) ? [...l] : [];
-      });
-      return listed
-        .map((a) => (typeof a === "string" ? a : a?.id))
-        .filter((n) => typeof n === "string" && n.length > 0);
+      if (typeof ctx.agent?.list === "function") {
+        const ham = await ctx.agent.list();
+        return veriDizisi(ham).filter((a) => a != null);
+      }
     } catch (err) {
       console.log("[model-router] agent list failed", err?.message ?? err);
-      return [];
     }
+    try {
+      if (typeof ctx.agent?.transform === "function") {
+        let listed = [];
+        await ctx.agent.transform((draft) => {
+          const l = typeof draft?.list === "function" ? draft.list() : [];
+          listed = Array.isArray(l) ? [...l] : [];
+        });
+        return listed.filter((a) => a != null);
+      }
+    } catch (err) {
+      console.log("[model-router] agent list failed", err?.message ?? err);
+    }
+    return [];
   };
+  const listAgents = async () =>
+    (await listAgentRecords())
+      .map((a) => (typeof a === "string" ? a : a?.id))
+      .filter((n) => typeof n === "string" && n.length > 0);
 
   // Karar 2 — siralama: bilinenler sabit sirada, bilinmeyenler alfabetik.
   const sortAgents = (names) => {
@@ -98,7 +230,7 @@ async function setup(ctx) {
     });
   };
 
-  // Karar 3 — hasOhMy tespiti: DOSYA VARLIGINDAN (runtime'da ctx.catalog/ctx.config YOK).
+  // Karar 3 — hasOhMy tespiti: ctx.plugin.list() (aktif plugin) + config dosyasi varligi.
   // Env override (test edilebilirlik): MODEL_ROUTER_OHMY_PATH.
   // Prod sirasi: ~/.config/opencode/oh-my-opencode-slim.json, sonra .jsonc.
   // Tum dosya erisimleri dinamik import + guard'li; tespit asla setup'u devirmez.
@@ -137,10 +269,31 @@ async function setup(ctx) {
     } catch {}
     return { path: adaylar[0] || "", exists: false };
   };
+  // oh-my plugin'inin GERCEKTEN yuklu olup olmadigi (ctx.plugin.list -> 2.6.x).
+  // Dosya varligi tek basina yetmez: plugin devre disiysa fallback'i router kendisi yurutmeli.
+  const ohmyPluginAktif = async () => {
+    try {
+      if (typeof ctx.plugin?.list === "function") {
+        const ham = await ctx.plugin.list();
+        const arr = veriDizisi(ham);
+        return arr.some((p) => {
+          const id = String(p?.id ?? "").toLowerCase();
+          const hedef = String(p?.source?.target ?? "").toLowerCase();
+          return id === "oh-my-opencode-slim" || hedef === "oh-my-opencode-slim";
+        });
+      }
+    } catch {}
+    return false;
+  };
   const probeOhMy = async () => {
     const signals = [];
     try {
       if (ctx?.ohMy != null || ctx?.["oh-my"] != null) signals.push("ctx oh-my key");
+    } catch {
+      // probe asla setup'u devirmez
+    }
+    try {
+      if (await ohmyPluginAktif()) signals.push("oh-my plugin");
     } catch {
       // probe asla setup'u devirmez
     }
@@ -153,9 +306,8 @@ async function setup(ctx) {
     return { hasOhMy: signals.length > 0, signals };
   };
 
-  // Katalog = opencode'un yukledigi aktif provider setidir (auth'suz provider katalogda
-  // yoktur — bu yuzden yalnizca auth'lu saglayicilar listelenir; kural otomatik saglanir).
-  // Gercek API: ctx.catalog.transform (v2 PluginContext'te model/provider/session alani yok).
+  // Katalog = OpenCode'un aktif model listesi (ctx.model.list); filtre asagida execute aninda uygulanir.
+  // OpenCode 2.6.x: ctx.catalog kaldirildi; ctx.provider.list + ctx.model.list kullanilir.
   // Filtre: SADECE enabled modeller listelenir (/models secicisiyle ayni kural).
   //   - provider kaydi `disabled === true` ise o provider ATLANIR (devre-disi sayacina).
   //   - model `info?.enabled !== true` ise ATLANIR (kapali sayacina; status'e bakilmaz).
@@ -257,8 +409,14 @@ async function setup(ctx) {
       if (ham != null) { const j = JSON.parse(ham); if (j && typeof j === "object") for (const k of Object.keys(j)) kume.add(String(k).toLowerCase()); }
     } catch {}
     try {
-      const cfgSag = ctx?.config?.provider;
-      if (cfgSag && typeof cfgSag === "object") for (const k of Object.keys(cfgSag)) kume.add(String(k).toLowerCase());
+      // OpenCode 2.6.x: ctx.config yok; aktif/bağlı provider'lar ctx.provider.list() ile gelir.
+      if (typeof ctx?.provider?.list === "function") {
+        const pr = await ctx.provider.list();
+        for (const p of veriDizisi(pr)) {
+          const pid = p?.id ?? p?.providerID;
+          if (typeof pid === "string" && pid.length > 0) kume.add(pid.toLowerCase());
+        }
+      }
     } catch {}
     try {
       for (const [envAd, pid] of Object.entries(ENV_SAGLAYICI)) {
@@ -289,61 +447,62 @@ async function setup(ctx) {
     if (kume.size > 0) bagliKume = kume;
   } catch {}
   // Gizli model kumesi — ayarlar > modeller ekrani ("pid/mid" anahtarlari, null = okunamadi).
+  // gizliKumeOku: HER cagrida drafts.sqlite'i taze okur (setup aninda donmaz); ayarlar >
+  // modeller ekranindaki gizle/goster degisiklikleri yeniden baslatmadan yansir.
+  // gorunurlukKayitlariOku: drafts.sqlite'taki tam user[] kayitlarini (show/hide girdileri)
+  // dondurur; OpenCode'un kendi visible() kurali (packages/app/src/context/models.tsx) bu
+  // girdileri + model release tarihini birlikte kullanir.
+  const gorunurlukKayitlariOku = async () => {
+    try {
+      const appData = (() => { try { return process.env.APPDATA || ""; } catch { return ""; } })();
+      const adaylar = [];
+      if (appData) adaylar.push(`${appData}/ai.opencode.desktop/drafts.sqlite`);
+      if (evKlasoru) {
+        adaylar.push(`${evKlasoru}/Library/Application Support/ai.opencode.desktop/drafts.sqlite`);
+        adaylar.push(`${evKlasoru}/.config/ai.opencode.desktop/drafts.sqlite`);
+      }
+      for (const dbYolu of adaylar) {
+        let ham = null;
+        try { ham = await sqliteModelDeger(dbYolu); } catch {}
+        if (typeof ham !== "string") continue;
+        try {
+          const j = JSON.parse(ham);
+          if (Array.isArray(j?.user) && j.user.length > 0) return j.user;
+        } catch { continue; }
+      }
+    } catch {}
+    return null;
+  };
+  const gizliKumeOku = async () => {
+    const kayitlar = await gorunurlukKayitlariOku();
+    if (!Array.isArray(kayitlar)) return null;
+    const kume = new Set();
+    for (const k of kayitlar) {
+      if (k?.visibility === "hide" && typeof k?.providerID === "string" && typeof k?.modelID === "string") {
+        kume.add(`${k.providerID.toLowerCase()}/${k.modelID.replace(/^~/, "").toLowerCase()}`);
+      }
+    }
+    return kume;
+  };
+  // Setup ani snapshot: yalnizca boot log + taze okuma bir nedenden basarisiz olursa
+  // (`katalogGorunur` icindeki geri donus icin) kullanilir.
   let gizliKume = null;
-  try {
-    const appData = (() => { try { return process.env.APPDATA || ""; } catch { return ""; } })();
-    const adaylar = [];
-    if (appData) adaylar.push(`${appData}/ai.opencode.desktop/drafts.sqlite`);
-    if (evKlasoru) {
-      adaylar.push(`${evKlasoru}/Library/Application Support/ai.opencode.desktop/drafts.sqlite`);
-      adaylar.push(`${evKlasoru}/.config/ai.opencode.desktop/drafts.sqlite`);
-    }
-    for (const dbYolu of adaylar) {
-      if (gizliKume != null) break;
-      let ham = null;
-      try { ham = await sqliteModelDeger(dbYolu); } catch {}
-      if (typeof ham !== "string") continue;
-      try {
-        const j = JSON.parse(ham);
-        const dizi = Array.isArray(j?.user) ? j.user : [];
-        const kume = new Set();
-        for (const k of dizi) {
-          if (k?.visibility === "hide" && typeof k?.providerID === "string" && typeof k?.modelID === "string") {
-            kume.add(`${k.providerID.toLowerCase()}/${k.modelID.replace(/^~/, "").toLowerCase()}`);
-          }
-        }
-        gizliKume = kume;
-      } catch {}
-    }
-  } catch {}
+  try { gizliKume = await gizliKumeOku(); } catch {}
   // Ham katalog (elemesiz; ad + bayraklarla birlikte tutulur).
-  let katalogHam = null;
-  try {
-    if (typeof ctx?.catalog?.transform === "function") {
-      const ham = [];
-      await ctx.catalog.transform((draft) => {
-        const recs = draft.provider.list();
-        for (const rec of recs ?? []) {
-          const pid = rec?.provider?.id;
-          if (typeof pid !== "string") continue;
-          let entries = [];
-          try { entries = rec.models instanceof Map ? [...rec.models.entries()] : Object.entries(rec.models ?? {}); } catch { continue; }
-          for (const [mid, info] of entries) {
-            if (typeof mid !== "string" || mid.length === 0) continue;
-            ham.push({
-              providerID: pid,
-              id: mid,
-              name: typeof info?.name === "string" ? info.name : "",
-              enabled: info?.enabled,
-              status: typeof info?.status === "string" ? info.status : "",
-              pDisabled: rec?.provider?.disabled === true,
-            });
-          }
-        }
-      });
-      if (ham.length > 0) katalogHam = dedupChain(ham);
+  // OpenCode 2.6.x: ctx.catalog kaldirildi -> aktif modeller ctx.model.list() ({location,data}).
+  // Her komut çağrısında tazelenir; aşağıdaki ilk okuma boot log içindir.
+  const katalogTazele = async () => {
+    try {
+      if (typeof ctx?.model?.list === "function") {
+        const ham = modelNormalize(await ctx.model.list());
+        if (ham.length > 0) return dedupChain(ham);
+      }
+    } catch (err) {
+      try { console.log("[model-router] model list failed", err?.message ?? err); } catch {}
     }
-  } catch { /* probe asla setup'u devirmez */ }
+    return null;
+  };
+  let katalogHam = await katalogTazele();
   // Execute-aninda eleme: bagli + gizli-degil + kapali-degil + deprecated-degil.
   // Korumali saglayicilar (mevcut atamalar + state zincirleri) baglanti filtresinden muaftir.
   const secenekFiltrele = (ham, bagli, gizli, korumali) => {
@@ -382,21 +541,52 @@ async function setup(ctx) {
         ? m
         : [m.providerID, m.id, m.variant].filter(Boolean).join("/");
 
-  // Karar 4 — mevcut atamalarin salt-okunur okumasi (okuma transform callback ICINDE; `draft.get` await'li).
+  // Karar 4 — mevcut atamalarin salt-okunur okumasi: tek `ctx.agent.list()` cagrisi.
+  // (2.6.x transform callback'i senkron ve kayit/tekrar oynatma icindir; okuma icin list kullanilir.)
+  const ajanKayitHaritasi = async () => {
+    const map = new Map();
+    for (const r of await listAgentRecords()) {
+      const id = typeof r === "string" ? r : r?.id;
+      if (typeof id === "string" && id.length > 0 && !map.has(id)) map.set(id, typeof r === "string" ? {} : r);
+    }
+    return map;
+  };
+  const modelRefFromAgent = (rec) => {
+    const m = rec?.model ?? rec?.modelID ?? null;
+    if (m != null && typeof m === "object" && typeof m.providerID === "string") {
+      const id = typeof m.id === "string" ? m.id : typeof m.model === "string" ? m.model : null;
+      if (id) {
+        const r = { providerID: m.providerID, id };
+        if (typeof m.variant === "string" && m.variant.length > 0) r.variant = m.variant;
+        return r;
+      }
+    }
+    if (typeof m === "string" && m.includes("/")) {
+      const i = m.indexOf("/");
+      if (i > 0 && i < m.length - 1) {
+        let rest = m.slice(i + 1);
+        let variant = null;
+        const h = rest.indexOf("#");
+        if (h > 0) { variant = rest.slice(h + 1); rest = rest.slice(0, h); }
+        if (rest.length > 0) {
+          const r = { providerID: m.slice(0, i), id: rest };
+          if (variant) r.variant = variant;
+          return r;
+        }
+      }
+    }
+    return null;
+  };
   const readAssignments = async (names) => {
     const snap = {};
     try {
-      if (typeof ctx.agent?.transform === "function") {
-        await ctx.agent.transform(async (draft) => {
-          for (const n of names) {
-            try {
-              const rec = typeof draft.get === "function" ? await draft.get(n) : draft?.[n];
-              snap[n] = formatModel(rec?.model ?? rec?.modelID ?? null);
-            } catch {
-              snap[n] = "—";
-            }
-          }
-        });
+      const map = await ajanKayitHaritasi();
+      for (const n of names) {
+        try {
+          snap[n] = formatModel(modelRefFromAgent(map.get(n)));
+        } catch {
+          snap[n] = "—";
+        }
       }
     } catch {
       // salt-okunur: hata yutulur
@@ -406,39 +596,90 @@ async function setup(ctx) {
   };
 
   // Mevcut atamalarin YAPILI okumasi: { <ajan>: { providerID, id, variant? } | null }.
-  // string degerde ilk "/" uzerinden bolunur (variant yok sayilir).
   const readAssignmentRefs = async (names) => {
     const snap = {};
     try {
-      if (typeof ctx.agent?.transform === "function") {
-        await ctx.agent.transform(async (draft) => {
-          for (const n of names) {
-            try {
-              const rec = typeof draft.get === "function" ? await draft.get(n) : draft?.[n];
-              const m = rec?.model ?? rec?.modelID ?? null;
-              if (m != null && typeof m === "object" && typeof m.providerID === "string" && typeof m.id === "string") {
-                const r = { providerID: m.providerID, id: m.id };
-                if (typeof m.variant === "string" && m.variant.length > 0) r.variant = m.variant;
-                snap[n] = r;
-              } else if (typeof m === "string" && m.includes("/")) {
-                const i = m.indexOf("/");
-                if (i > 0 && i < m.length - 1) snap[n] = { providerID: m.slice(0, i), id: m.slice(i + 1) };
-                else snap[n] = null;
-              } else {
-                snap[n] = null;
-              }
-            } catch {
-              snap[n] = null;
-            }
-          }
-        });
-      }
+      const map = await ajanKayitHaritasi();
+      for (const n of names) snap[n] = modelRefFromAgent(map.get(n));
     } catch {
       // salt-okunur: hata yutulur
     }
     for (const n of names) if (!(n in snap)) snap[n] = null;
     return snap;
   };
+
+  // State dosyasi okuma: { chains } (bozuk/eksik dosya -> bos zincir, hata firlatmaz).
+  const stateOku = async () => {
+    try {
+      const ham = await dosyaOku(stateYolu);
+      if (ham == null) return { chains: {} };
+      const j = JSON.parse(ham);
+      const ch = j != null && typeof j === "object" && j.chains != null && typeof j.chains === "object" ? j.chains : {};
+      return { chains: ch };
+    } catch {
+      return { chains: {} };
+    }
+  };
+
+  // Zincir girdisi -> Model.Ref { providerID, id, variant? } (gecersiz -> null).
+  const zincirRef = (e) => {
+    if (e == null || typeof e !== "object") return null;
+    if (typeof e.providerID !== "string" || typeof e.id !== "string") return null;
+    if (e.providerID.length === 0 || e.id.length === 0) return null;
+    const r = { providerID: e.providerID, id: e.id };
+    if (typeof e.variant === "string" && e.variant.length > 0) r.variant = e.variant;
+    return r;
+  };
+
+  // State'teki zincirlerin birincil modellerini TUM ajanlara (alt ajanlar + gizli ajanlar dahil)
+  // runtime transform ile uygula. Config dosyasinda blogu olmayan ajanlar da boylece atanir.
+  // Transform callback'i senkron olmalidir (2.6.x sozlesmesi); zincirler bellek onbelleginden okunur.
+  let uygulananZincirler = {};
+  let runtimeUygulananlar = new Set();
+  const zincirOnbellekYukle = async () => {
+    const st = await stateOku();
+    uygulananZincirler = st?.chains != null && typeof st.chains === "object" ? st.chains : {};
+  };
+  await zincirOnbellekYukle();
+  try {
+    if (typeof ctx.agent?.transform === "function") {
+      track(
+        await ctx.agent.transform((editor) => {
+          try {
+            runtimeUygulananlar = new Set();
+            const mevcut = new Set(
+              (typeof editor?.list === "function" ? editor.list() : [])
+                .map((a) => (typeof a === "string" ? a : a?.id))
+                .filter((x) => typeof x === "string" && x.length > 0)
+            );
+            for (const ajan of Object.keys(uygulananZincirler)) {
+              if (!mevcut.has(ajan)) continue;
+              const ref = zincirRef(uygulananZincirler[ajan]?.primary);
+              if (!ref) continue;
+              try {
+                if (typeof editor.get === "function" && !editor.get(ajan)) continue;
+                editor.update(ajan, (agent) => {
+                  const yeni = { ...ref };
+                  // State primary'sinde variant yoksa mevcut ayni modelin variant'ini koru.
+                  const eski = agent?.model;
+                  if (!yeni.variant && eski != null && typeof eski === "object") {
+                    const eskiId = typeof eski.id === "string" ? eski.id : typeof eski.model === "string" ? eski.model : null;
+                    if (eski.providerID === yeni.providerID && eskiId === yeni.id && typeof eski.variant === "string" && eski.variant.length > 0) {
+                      yeni.variant = eski.variant;
+                    }
+                  }
+                  agent.model = yeni;
+                });
+                runtimeUygulananlar.add(ajan);
+              } catch {}
+            }
+          } catch {}
+        })
+      );
+    }
+  } catch (err) {
+    console.log("[model-router] agent model transform failed", err?.message ?? err);
+  }
 
   // Secondary/tertiary her zaman sadece state dosyasinda durur
   // (retry steering sonraki fazda bu dosyayi okuyacak).
@@ -449,8 +690,8 @@ async function setup(ctx) {
         ? `Model secenekleri (ayarlar > modeller ekranindaki aktif kumeyle ayni kural: bagli saglayici + gizli-degil; ad parantezde):\n${secenekler.map((m) => `  - ${m.providerID}/${m.id}${m.name ? ` — ${m.name}` : ""}`).join("\n")}`
         : "Kesfedilmis model katalogu yok. Model listesini ASLA uydurma/tahmin etme. `question` ile SADECE ajan sorusunu sor, model sorularinda secenek sunma; once `opencode models` komutunun GERCEK ciktisini alip o ciktiyi kullaniciya gosterip onay iste. Onaylanan ciktidaki SADECE aktif (auth'lu) saglayici ve modelleri secenek yap. Ayni model farkli saglayicida AYRI secenektir (provider/id ciftiyle listele).";
     const applyBlock = hasOhMy
-      ? "Secilen primary'yi HEMEN uygula: oh-my-oh-my slim config dosyasi (`oh-my-opencode-slim.json`) icinde `agents.<ajan>.model` alanina yaz. Boyle bir alan/blok yoksa host config'e dokunma, sadece state dosyasina yaz."
-      : "Secilen primary'yi HEMEN uygula: host config dosyasi (`opencode.jsonc`) icinde `agent.<ajan>.model` alanina \"provider/id\" degeri yaz.";
+      ? "Secilen zinciri HEMEN uygula: oh-my-opencode-slim config dosyasi (`oh-my-opencode-slim.json`) icinde `agents.<ajan>.model` alanina [primary, secondary, tertiary] dizisini yaz (mevcut girdi stili string/obje ise onu koru; variant varsa obje olarak). Boyle bir alan/blok yoksa host config'e dokunma, sadece state dosyasina yaz."
+      : "Secilen primary'yi HEMEN uygula: host config dosyasi (`opencode.jsonc`) icinde `agents.<ajan>.model` (yoksa mevcut `agent.<ajan>.model`) alanina \"provider/id\" degeri yaz.";
     return [
       "OpenCode Model Router — ajan zinciri secimi. Asagidaki adimlari sirayla uygula:",
       "",
@@ -464,12 +705,12 @@ async function setup(ctx) {
       "  Variant SORMA; her girdinin mevcut variant degeri korunur.",
       "",
       "ADIM 2 — Sonucu state dosyasina yaz:",
-      `  Yol: ${STATE_PATH}`,
+      `  Yol: ${stateYolu}`,
       "  Format: { version: 1, updatedAt, chains: { <ajan>: { primary: { providerID, id, variant? }, secondary: { ... }, tertiary: { ... } | null } } }",
       "  updatedAt = su anki zaman (ISO). Diger ajanlarin mevcut zincirlerini koru (dosya varsa once oku, sadece secilen ajani guncelle).",
       "",
       `ADIM 3 — ${applyBlock}`,
-      "  Secondary/tertiary her zaman sadece state dosyasinda durur (retry steering sonraki fazda bu dosyayi okuyacak).",
+      "  Secondary/tertiary her zaman state dosyasinda durur; fallback'i oh-my (oh-my modunda) ya da router retry hook'u (host modunda) bu dosyadan uygular.",
       "",
       "ADIM 4 — Kullaniciya 3 satirlik ozet ver:",
       "  Satir 1: secilen ajan.",
@@ -511,26 +752,30 @@ async function setup(ctx) {
                 if (typeof cur === "string" && cur.includes("/")) korumali.add(cur.split("/")[0].toLowerCase());
               }
               try {
-                const sh = await dosyaOku(STATE_PATH);
-                if (sh != null) {
-                  const sj = JSON.parse(sh);
-                  const ch = sj?.chains;
-                  if (ch && typeof ch === "object") for (const k of Object.keys(ch)) {
-                    for (const slot of ["primary", "secondary", "tertiary"]) {
-                      const p = ch[k]?.[slot]?.providerID;
-                      if (typeof p === "string") korumali.add(p.toLowerCase());
-                    }
+                const ch = (await stateOku()).chains;
+                if (ch && typeof ch === "object") for (const k of Object.keys(ch)) {
+                  for (const slot of ["primary", "secondary", "tertiary"]) {
+                    const p = ch[k]?.[slot]?.providerID;
+                    if (typeof p === "string") korumali.add(p.toLowerCase());
                   }
                 }
               } catch {}
-              const filtre = secenekFiltrele(katalogHam, bagliKume, gizliKume, korumali);
+              // Gizli kume + katalog komut aciliminda da taze okunur; snapshot yalnizca geri donus.
+              let gizliSecenek = gizliKume;
+              try { gizliSecenek = await gizliKumeOku(); } catch {}
+              let tazeKatalog = katalogHam;
+              try { tazeKatalog = (await katalogTazele()) ?? katalogHam; } catch {}
+              const filtre = secenekFiltrele(tazeKatalog, bagliKume, gizliSecenek, korumali);
               try { console.log(`[model-router] secenek: ${filtre.liste.length} model (e-bagli:${filtre.say.bagli}/e-gizli:${filtre.say.gizli}/e-kapali:${filtre.say.kapali}/e-eski:${filtre.say.eski}/e-sag:${filtre.say.sagKapali}${filtre.geriDonus ? ", geri-donus" : ""})`); } catch {}
               const text = buildInstruction(names, assign, hasOhMy, signals, filtre.liste);
               const sid = invocation?.sessionID;
               // oh-my yolu: invocation.sessionID + ctx.session.prompt (guard'li).
               try {
                 if (sid != null && typeof ctx.session?.prompt === "function") {
-                  await ctx.session.prompt({ sessionID: sid, text });
+                  const promptGirdi = { sessionID: sid, text };
+                  const teslim = invocation?.delivery;
+                  if (teslim === "steer" || teslim === "queue") promptGirdi.delivery = teslim;
+                  await ctx.session.prompt(promptGirdi);
                   return;
                 }
               } catch (err) {
@@ -572,21 +817,129 @@ async function setup(ctx) {
     console.log("[model-router] command register failed", err?.message ?? err);
   }
 
-  // Karar 5 — retry hook: faz-2'de de SADECE log; event.decision'a dokunulmaz (steering sonraki faz).
+  // Karar 5 — retry hook: ajan zincirini uygulayan router fallback'i.
+  // oh-my plugin'i aktifse ve o ajan icin oh-my config'inde zincir varsa oh-my'nin kendi
+  // failover'u (retry hook) yonetir; cift mudahale/atlama olmamasi icin router susar.
+  // Diger tum ajanlar (host modu, build/plan/compaction/summary/title, ozel alt ajanlar)
+  // icin state zinciri uzerinden switchModel + decision.retry uygulanir.
+  const ohmyZincirVar = async (ajan) => {
+    try {
+      const o = await ohmyCozumle();
+      if (!o.exists || !o.path) return false;
+      const ham = await dosyaOku(o.path);
+      if (ham == null) return false;
+      const cfg = jsoncCozumle(ham);
+      if (cfg == null) return false;
+      if (Array.isArray(cfg?.disabled_agents) && cfg.disabled_agents.includes(ajan)) return false;
+      // oh-my failover'u kapaliysa (config veya hook) router devralir.
+      if (cfg?.fallback?.enabled === false) return false;
+      if (Array.isArray(cfg?.disabled_hooks) && cfg.disabled_hooks.includes("foreground-fallback")) return false;
+      const uzunluk = (v) => (Array.isArray(v) ? v.length : typeof v === "string" && v.length > 0 ? 1 : 0);
+      const ust = cfg?.agents?.[ajan]?.model;
+      if (ust != null && uzunluk(ust) > 0) return true;
+      const aktif = typeof cfg?.preset === "string" ? cfg.preset : null;
+      const presetModel = aktif ? cfg?.presets?.[aktif]?.[ajan]?.model : undefined;
+      return uzunluk(presetModel) > 0;
+    } catch {
+      return false;
+    }
+  };
+  // Kendi fallback'imiz icin hata sinifi: saglayici/ag/kota/model erisim hatalarinda
+  // siradaki modele gecilir. Kullanici iptali ve icerik filtresi kapsam disi.
+  const hataYedeklenebilir = (err) => {
+    try {
+      if (err == null) return false;
+      if (typeof err === "string") {
+        return /rate.?limit|quota|overload|timeout|fetch failed|socket hang up|ECONN|ENOTFOUND|not available|no longer available|end of life|internal server error|bad gateway|service unavailable|gateway timeout/i.test(err);
+      }
+      const type = typeof err?.type === "string" ? err.type : "";
+      const status = typeof err?.status === "number" ? err.status : undefined;
+      if (/abort|cancel/i.test(type)) return false;
+      if (type === "provider.content-filter") return false;
+      if (type.startsWith("provider.")) return true;
+      if (status !== undefined && status >= 400 && status < 600) return true;
+      const msg = `${err?.message ?? ""} ${err?.response?.body ?? ""}`;
+      return /rate.?limit|too many requests|quota|overload|resource.?exhausted|timeout|fetch failed|socket hang up|ECONN|ENOTFOUND|not available|no longer available|end of life|internal server error|bad gateway|service unavailable|gateway timeout|invalid.?request/i.test(msg);
+    } catch {
+      return false;
+    }
+  };
+  const yedekOturumlar = new Map();
+  const YEDEK_TTL_MS = 15 * 60 * 1000;
+  const yedekHook = async (event) => {
+    try {
+      const sid = typeof event?.sessionID === "string" ? event.sessionID : "";
+      const ajan = typeof event?.agent === "string" ? event.agent : "";
+      const model = event?.model;
+      const from = model && typeof model.providerID === "string" && typeof model.id === "string"
+        ? `${model.providerID}/${model.id}`
+        : "";
+      console.log(`[model-router] retry event (agent:${ajan || "?"} model:${from || "?"} attempt:${event?.attempt ?? "?"})`);
+      if (!sid || !ajan) return;
+      if (typeof ctx.session?.switchModel !== "function") return;
+      if (!hataYedeklenebilir(event?.error)) return;
+      // oh-my yonetiyorsa karisma.
+      try {
+        if ((await ohmyPluginAktif()) && (await ohmyZincirVar(ajan))) return;
+      } catch {}
+      const { chains } = await stateOku();
+      const z = chains?.[ajan];
+      const refs = [z?.primary, z?.secondary, z?.tertiary].map(zincirRef).filter(Boolean);
+      const refMap = new Map();
+      const zincir = [];
+      for (const r of refs) {
+        const k = `${r.providerID}/${r.id}`;
+        if (!refMap.has(k)) {
+          refMap.set(k, r);
+          zincir.push(k);
+        }
+      }
+      if (zincir.length === 0) return;
+      const simdi = Date.now();
+      for (const [k, v] of yedekOturumlar) {
+        if (simdi - (v?.son ?? 0) > YEDEK_TTL_MS) yedekOturumlar.delete(k);
+      }
+      if (yedekOturumlar.size > 200) {
+        const ilk = yedekOturumlar.keys().next().value;
+        if (ilk != null) yedekOturumlar.delete(ilk);
+      }
+      let oturum = yedekOturumlar.get(sid);
+      if (oturum == null) oturum = { tried: new Set(), son: 0 };
+      oturum.son = simdi;
+      // Sirali zincir: mevcut model zincirdeyse oradan sonrasi; degilse basa zincir eklenir.
+      const sirali = zincir.includes(from) ? zincir : [from, ...zincir];
+      const idx = sirali.indexOf(from);
+      if (from === zincir[0] && oturum.tried.size > 1) oturum.tried = new Set();
+      if (from) oturum.tried.add(from);
+      if (idx > 0) for (let i = 0; i < idx; i++) oturum.tried.add(sirali[i]);
+      const sonraki = sirali.find((k) => !oturum.tried.has(k));
+      if (!sonraki) {
+        yedekOturumlar.set(sid, oturum);
+        console.log(`[model-router] fallback zinciri tukendi (agent:${ajan} session:${sid})`);
+        return;
+      }
+      const hedef = refMap.get(sonraki);
+      if (!hedef) return;
+      try {
+        await ctx.session.switchModel({ sessionID: sid, model: hedef });
+        oturum.tried.add(sonraki);
+        yedekOturumlar.set(sid, oturum);
+        event.decision = { retry: true, delay: 0 };
+        console.log(`[model-router] fallback switch: ${ajan} ${from || "?"} -> ${sonraki} (session:${sid})`);
+      } catch (err) {
+        console.log("[model-router] fallback switch failed", err?.message ?? err);
+      }
+    } catch (err) {
+      console.log("[model-router] retry hook error", err?.message ?? err);
+    }
+  };
   try {
     if (typeof ctx.session?.hook === "function") {
-      track(
-        await ctx.session.hook("retry", async (event) => {
-          const canSteer = typeof ctx.session?.switchModel === "function";
-          console.log(
-            `[model-router] retry event (steer:${canSteer ? "ready" : "pending"})`,
-            event?.agent ?? event?.agentName ?? ""
-          );
-          // Steering sonraki fazda; bu fazda event.decision'a dokunulmaz.
-        })
-      );
+      track(await ctx.session.hook("retry", yedekHook));
       if (typeof ctx.session?.switchModel !== "function")
-        console.log("[model-router] switchModel yok — steering beklemede, hook yalnizca loglar");
+        console.log("[model-router] switchModel yok — fallback steering devre disi, hook yalnizca loglar");
+      else
+        console.log("[model-router] retry fallback steering aktif");
     }
   } catch (err) {
     console.log("[model-router] retry hook failed", err?.message ?? err);
@@ -603,16 +956,8 @@ async function setup(ctx) {
       } catch {}
       return 37337;
     })();
-    const SERVER_VERSION = "0.3.1";
-    // State yolu: sabit varsayilan; test override: MODEL_ROUTER_STATE_PATH.
-    // (LOG_PATH'tan ONCE tanimli olmali — TDZ.)
-    const stateYolu = (() => {
-      try {
-        const p = process.env.MODEL_ROUTER_STATE_PATH;
-        if (typeof p === "string" && p.length > 0) return p;
-      } catch {}
-      return STATE_PATH;
-    })();
+    const SERVER_VERSION = "0.4.0";
+    // stateYolu setup basinda tanimli (transform/komut/retry hook da ayni yolu kullanir).
     // Log dosyasi: state dosyasinin kardesi (prod: model-router-server.log).
     // Override yolu farkli biterse ASLA state dosyasinin kendisi olmaz (+ ".server.log").
     const LOG_PATH = (() => {
@@ -649,23 +994,6 @@ async function setup(ctx) {
     } catch {}
     let nodeSurum = "unknown";
     try { if (typeof process?.version === "string" && process.version) nodeSurum = process.version; } catch {}
-    // Model listesi normalize: array ya da {data:[...]}; elemanlardan providerID + (id|modelID).
-    const modelNormalize = (ham) => {
-      const dizi = Array.isArray(ham) ? ham : ham != null && Array.isArray(ham.data) ? ham.data : [];
-      const out = [];
-      for (const m of dizi) {
-        try {
-          const pid = m?.providerID ?? m?.provider ?? null;
-          const mid = m?.id ?? m?.modelID ?? m?.model ?? null;
-          if (typeof pid === "string" && pid.length > 0 && typeof mid === "string" && mid.length > 0) {
-            const rec = { providerID: pid, id: mid };
-            if (typeof m?.name === "string" && m.name.length > 0) rec.name = m.name;
-            out.push(rec);
-          }
-        } catch {}
-      }
-      return out;
-    };
     // Model kaynagi sirasi: (a) ctx.model?.list, (b) yerel HTTP (service.json port+password).
     // Parola asla loglanmaz/yanita konmaz; hatalar sanitize edilir.
     const modelleriGetir = async () => {
@@ -757,24 +1085,35 @@ async function setup(ctx) {
       body: JSON.stringify(o),
     });
     const hataYanit = (status, msg) => jsonYanit({ ok: false, error: msg }, status);
-    // State okuma: { chains } (bozuk/eksik dosya -> bos zincir, hata firlatmaz).
-    const stateOku = async () => {
-      try {
-        const ham = await dosyaOku(stateYolu);
-        if (ham == null) return { chains: {} };
-        const j = JSON.parse(ham);
-        const ch = j != null && typeof j === "object" && j.chains != null && typeof j.chains === "object" ? j.chains : {};
-        return { chains: ch };
-      } catch {
-        return { chains: {} };
-      }
-    };
+    // stateOku setup kapsaminda tanimli (transform/komut/retry hook ile paylasilir).
     // Zincir girdisi -> "provider/id" (gecersiz -> null).
     const refStr = (e) =>
       e != null && typeof e === "object" && typeof e.providerID === "string" && typeof e.id === "string" &&
       e.providerID.length > 0 && e.id.length > 0
         ? `${e.providerID}/${e.id}`
         : null;
+    // Host config'e yazilacak model degeri: state variant'i varsa "provider/id#variant";
+    // yoksa mevcut deger ayni modelin variant'ini tasiyorsa onu koru.
+    const primYazDegeri = (e, mevcut) => {
+      const taban = refStr(e);
+      if (!taban) return null;
+      if (typeof e?.variant === "string" && e.variant.length > 0) return `${taban}#${e.variant}`;
+      try {
+        if (typeof mevcut === "string" && mevcut.startsWith(`${taban}#`) && mevcut.length > taban.length + 1) return mevcut;
+        if (mevcut != null && typeof mevcut === "object") {
+          const mid = typeof mevcut.id === "string" ? mevcut.id : typeof mevcut.model === "string" ? mevcut.model : null;
+          if (mevcut.providerID === e.providerID && mid === e.id && typeof mevcut.variant === "string" && mevcut.variant.length > 0)
+            return `${taban}#${mevcut.variant}`;
+        }
+      } catch {}
+      return taban;
+    };
+    const refModelUygun = (val, e) => {
+      const taban = refStr(e);
+      if (!taban || typeof val !== "string") return false;
+      if (typeof e?.variant === "string" && e.variant.length > 0) return val === `${taban}#${e.variant}`;
+      return val === taban || val.startsWith(`${taban}#`);
+    };
     // "provider/id" -> { providerID, id }; ILK "/" uzerinden bol (id'de slash olabilir).
     const strRef = (s) => {
       try {
@@ -786,15 +1125,42 @@ async function setup(ctx) {
         return null;
       }
     };
-    // Gorunurluk anahtari (gizliKume uretimiyle ayni normalizasyon: kucuk harf + bas `~` temizligi).
-    const gizliAnahtar = (pid, mid) => {
-      try {
-        return `${String(pid ?? "").toLowerCase()}/${String(mid ?? "").replace(/^~/, "").toLowerCase()}`;
-      } catch {
-        return "/";
+    // Gorunurluk: OpenCode seçici visible() kuralının (packages/app/src/context/models.tsx)
+    // birebir aynası: (1) "hide" girdisi → gizli; (2) "show" → görünür; (3) girdisiz + son
+    // 6 ay içinde yayınlanmış ("latest") → görünür; (4) girdisiz + release tarihi geçersiz/yok
+    // → görünür; (5) girdisiz + 6 aydan eski → gizli. Mağara + katalog HER istekte taze okunur.
+    const gorunurlukViz = (kayitlar) => {
+      const verbatim = new Map();
+      const norm = new Map();
+      for (const k of kayitlar ?? []) {
+        try {
+          if (typeof k?.providerID !== "string" || typeof k?.modelID !== "string") continue;
+          if (k.visibility !== "show" && k.visibility !== "hide") continue;
+          verbatim.set(`${k.providerID}:${k.modelID}`, k.visibility);
+          norm.set(
+            `${k.providerID.toLowerCase()}:${k.modelID.replace(/^~/, "").toLowerCase()}`,
+            k.visibility,
+          );
+        } catch {}
       }
+      return { verbatim, norm };
     };
-    // Katalog (ctx.model?.list) + gorunurluk filtresi: katalog - gizli = gorunur.
+    // release zamanı: ms sayı veya dize; 10 haneli saniye değeri x1000; çözülemezse NaN.
+    const zamanCoz = (rl) => {
+      try {
+        if (typeof rl === "number" && Number.isFinite(rl))
+          return rl > 1e12 ? rl : rl > 1e9 ? rl * 1000 : NaN;
+        if (typeof rl === "string" && rl.length > 0) {
+          const t = Date.parse(rl);
+          if (Number.isFinite(t)) return t;
+        }
+      } catch {}
+      return NaN;
+    };
+    // "latest" kuralı: |şimdi − released| < 6 ay (dayjs `diffNow().as("months") < 6` benzeri).
+    const yariYilMs = 6 * 30.44 * 24 * 3600 * 1000;
+    const enYeniMi = (ts) => Number.isFinite(ts) && Math.abs(Date.now() - ts) < yariYilMs;
+    // Katalog (ctx.model?.list) + gorunurluk filtresi: OpenCode picker'ının aynısı.
     const katalogGorunur = async () => {
       let sonuc = null;
       try {
@@ -803,15 +1169,29 @@ async function setup(ctx) {
         sonuc = { source: "none", models: [], error: hataTemizle(err) };
       }
       const tum = Array.isArray(sonuc?.models) ? sonuc.models : [];
+      let kayitlar = [];
+      try {
+        const r = await gorunurlukKayitlariOku();
+        if (Array.isArray(r)) kayitlar = r;
+      } catch {}
+      const viz = gorunurlukViz(kayitlar);
       const gorunur = [];
-      let gizliSay = 0;
       for (const m of tum) {
         try {
-          if (gizliKume != null && gizliKume.has(gizliAnahtar(m?.providerID, m?.id))) {
-            gizliSay++;
-            continue;
+          const pid = String(m?.providerID ?? "");
+          const mid = String(m?.id ?? "");
+          let durum = viz.verbatim.get(`${pid}:${mid}`);
+          if (durum == null) {
+            durum = viz.norm.get(`${pid.toLowerCase()}:${mid.replace(/^~/, "").toLowerCase()}`);
           }
-          gorunur.push(m);
+          const ts = zamanCoz(m?.released);
+          const gorunurMu =
+            durum === "hide"
+              ? false
+              : durum === "show"
+                ? true
+                : enYeniMi(ts) || !Number.isFinite(ts);
+          if (gorunurMu) gorunur.push(m);
         } catch {
           try {
             gorunur.push(m);
@@ -833,7 +1213,13 @@ async function setup(ctx) {
       } catch {
         gorSirali = gorunur;
       }
-      return { source: sonuc?.source ?? "none", tum: tumSirali, gorunur: gorSirali, gizliSay, error: sonuc?.error ?? null };
+      return {
+        source: sonuc?.source ?? "none",
+        tum: tumSirali,
+        gorunur: gorSirali,
+        gizliSay: Math.max(0, tum.length - gorunur.length),
+        error: sonuc?.error ?? null,
+      };
     };
     // Statik web dizini: MODEL_ROUTER_WEB_DIR -> ~/.config/opencode/model-router-web/
     // -> modul dizininden ../../web (spec) -> ../web (repo duzeni yedegi). index.html varligi aranir.
@@ -1165,12 +1551,7 @@ async function setup(ctx) {
               if (ham == null) {
                 notes.push("oh-my dosyasi okunamadi; degistirilmedi");
               } else {
-                let cfg = null;
-                try {
-                  cfg = JSON.parse(ham);
-                } catch {
-                  cfg = null;
-                }
+                let cfg = jsoncCozumle(ham);
                 if (cfg == null || typeof cfg !== "object") {
                   notes.push("oh-my JSON parse edilemedi; dosya degistirilmedi");
                 } else {
@@ -1245,37 +1626,47 @@ async function setup(ctx) {
                 } catch {
                   hcfg = null;
                 }
-                if (hcfg != null && typeof hcfg === "object" && hcfg.agent != null && typeof hcfg.agent === "object") {
-                  let degisti = false;
-                  for (const ajan of Object.keys(chains)) {
-                    try {
-                      if (!(ajan in hcfg.agent)) continue; // yeni ajan anahtari EKLENMEZ
-                      const blk = hcfg.agent[ajan];
-                      if (blk == null || typeof blk !== "object") continue;
-                      const prim = refStr(chains[ajan]?.primary);
-                      if (!prim) continue;
-                      hostGuncel.push(ajan);
-                      if (blk.model !== prim) {
-                        blk.model = prim;
-                        degisti = true;
+                if (hcfg != null && typeof hcfg === "object") {
+                  // OpenCode V2 `agents`, eski configlerde `agent`; ikisi de mevcutsa ikisi guncellenir.
+                  const bolumler = [hcfg.agents, hcfg.agent].filter(
+                    (b) => b != null && typeof b === "object" && !Array.isArray(b)
+                  );
+                  if (bolumler.length > 0) {
+                    let degisti = false;
+                    for (const bolum of bolumler) {
+                      for (const ajan of Object.keys(chains)) {
+                        try {
+                          if (!(ajan in bolum)) continue; // yeni ajan anahtari EKLENMEZ
+                          const blk = bolum[ajan];
+                          if (blk == null || typeof blk !== "object") continue;
+                          const prim = primYazDegeri(chains[ajan]?.primary, blk.model);
+                          if (!prim) continue;
+                          if (!hostGuncel.includes(ajan)) hostGuncel.push(ajan);
+                          if (blk.model !== prim) {
+                            blk.model = prim;
+                            degisti = true;
+                          }
+                        } catch {}
                       }
-                    } catch {}
-                  }
-                  if (degisti) {
-                    try {
-                      await fs.copyFile(hostYolu, `${hostYolu}.model-router.bak`);
-                      backups.push(`${hostYolu}.model-router.bak`);
-                    } catch {
-                      notes.push("host yedegi alinamadi; host degistirilmedi");
-                      degisti = false;
                     }
                     if (degisti) {
                       try {
-                        await fs.writeFile(hostYolu, JSON.stringify(hcfg, null, 2), "utf8");
+                        await fs.copyFile(hostYolu, `${hostYolu}.model-router.bak`);
+                        backups.push(`${hostYolu}.model-router.bak`);
                       } catch {
-                        notes.push("host yazilamadi");
+                        notes.push("host yedegi alinamadi; host degistirilmedi");
+                        degisti = false;
+                      }
+                      if (degisti) {
+                        try {
+                          await fs.writeFile(hostYolu, JSON.stringify(hcfg, null, 2), "utf8");
+                        } catch {
+                          notes.push("host yazilamadi");
+                        }
                       }
                     }
+                  } else {
+                    notes.push("host config'te agents/agent bolumu yok; host guncellenmedi");
                   }
                 } else {
                   // JSONC (yorumlu) dususu: blok-kapsamli regex ile sadece model degeri degisir.
@@ -1287,27 +1678,37 @@ async function setup(ctx) {
                     try {
                       const prim = refStr(chains[ajan]?.primary);
                       if (!prim) continue;
-                      const blokRe = new RegExp(`"${esc(ajan)}"\\s*:\\s*\\{[^}]*?"model"\\s*:\\s*"[^"]*"`);
-                      const m = yeni.match(blokRe);
-                      if (!m) continue; // blok yoksa EKLEME
+                      const blokRe = new RegExp(`"${esc(ajan)}"\\s*:\\s*\\{[^}]*?"model"\\s*:\\s*"[^"]*"`, "g");
+                      let eslesti = false;
                       yeni = yeni.replace(blokRe, (b) => {
+                        eslesti = true;
                         try {
-                          return b.replace(/("model"\s*:\s*")[^"]*(")/, `$1${prim}$2`);
+                          return b.replace(/("model"\s*:\s*")([^"]*)(")/, (_, p1, eski, p3) => {
+                            const yeniDeger = primYazDegeri(chains[ajan]?.primary, eski) ?? prim;
+                            return `${p1}${yeniDeger}${p3}`;
+                          });
                         } catch {
                           return b;
                         }
                       });
-                      dokunulan.push(ajan);
+                      if (eslesti) dokunulan.push(ajan);
                     } catch {}
                   }
-                  // Dogrulama: her dokunulan blokta model degeri beklenen primary mi?
+                  // Dogrulama: dokunulan HER blokta model degeri beklenen primary (veya korunan variant) mi?
                   let gecerli = true;
                   for (const ajan of dokunulan) {
                     try {
-                      const prim = refStr(chains[ajan]?.primary);
-                      const blokRe = new RegExp(`"${esc(ajan)}"\\s*:\\s*\\{[^}]*?"model"\\s*:\\s*"([^"]*)"`);
-                      const m = yeni.match(blokRe);
-                      if (!m || m[1] !== prim) {
+                      const blokRe = new RegExp(`"${esc(ajan)}"\\s*:\\s*\\{[^}]*?"model"\\s*:\\s*"([^"]*)"`, "g");
+                      let m = null;
+                      let bulundu = false;
+                      while ((m = blokRe.exec(yeni)) !== null) {
+                        bulundu = true;
+                        if (!refModelUygun(m[1], chains[ajan]?.primary)) {
+                          gecerli = false;
+                          break;
+                        }
+                      }
+                      if (!bulundu) {
                         gecerli = false;
                         break;
                       }
@@ -1342,6 +1743,9 @@ async function setup(ctx) {
             }
           }
           try {
+            await zincirOnbellekYukle();
+          } catch {}
+          try {
             if (typeof ctx.agent?.reload === "function") {
               await ctx.agent.reload();
               reload = "ok";
@@ -1351,61 +1755,113 @@ async function setup(ctx) {
           } catch {
             reload = "failed";
           }
+          // Runtime transform ile TUM ajanlara (config blogu olmayanlar dahil) uygulananlar.
+          const runtimeApplied = reload === "ok" ? [...runtimeUygulananlar] : [];
           let target = "host";
           try {
             if (o.exists) target = hostGuncel.length > 0 ? "both" : "oh-my";
           } catch {}
-          return jsonYanit({ ok: true, target, agents: uygulanan, hostUpdated: hostGuncel, reload, backups, notes });
+          return jsonYanit({ ok: true, target, agents: uygulanan, hostUpdated: hostGuncel, runtimeApplied, reload, backups, notes });
         }
         return { status: 404, contentType: "application/json", body: JSON.stringify({ error: "not found" }) };
       } catch (err) {
         return { status: 500, contentType: "application/json", body: JSON.stringify({ error: hataTemizle(err) }) };
       }
     };
-    // Bind sirasi: once Bun.serve, olmazsa node:http. Basarisizsa logla ve gec (baska port denenmez).
-    let sunucu = null;
-    let baglanti = "";
+    // Her setup kendi istek isleyicisini kaydeder; istekler EN YENI kayda gider. Eski
+    // instance dispose olunca yalnizca kendi kaydi duser, yenisinin kaydi kalir.
+    // Liste sinirli tutulur: OpenCode bazi durumlarda eski instance'i dispose etmeden
+    // yeniden yukler; sinirsiz buyume bayat ctx kapanislarini bellekte tutardi. Istekler
+    // zaten yalnizca en yeni kaydi kullandigi icin eski kayitlar ise yaramaz.
+    const benimKayit = { karsila: istekKarsila, logSatir };
     try {
-      if (typeof globalThis.Bun?.serve === "function") {
+      PAYLASIM.isleyiciler.push(benimKayit);
+      while (PAYLASIM.isleyiciler.length > 3) PAYLASIM.isleyiciler.shift();
+      PAYLASIM.logSatir = logSatir;
+    } catch {}
+    // Dispose'da yalnizca kendi kaydini dusur; yeni instance'in kaydi yerinde kalir.
+    track(() => {
+      try {
+        const l = PAYLASIM.isleyiciler;
+        if (Array.isArray(l)) {
+          const i = l.indexOf(benimKayit);
+          if (i >= 0) l.splice(i, 1);
+        }
+      } catch {}
+    });
+    // Istek EN YENI kayittan baslar; o kayit hata firlatirsa (reload aninda bayat ctx)
+    // bir onceki kayda duser. Sadece firlatilan hatalarda geri donulur — mesru 4xx/5xx
+    // yanitlari aynen korunur.
+    const istekIsle = async (method, pathname, query, govde) => {
+      let liste = [];
+      try {
+        liste = Array.isArray(PAYLASIM.isleyiciler) ? PAYLASIM.isleyiciler.slice().reverse() : [];
+      } catch {}
+      if (liste.length === 0) liste = [benimKayit];
+      let sonHata = null;
+      for (const k of liste) {
         try {
-          sunucu = globalThis.Bun.serve({
-            hostname: "127.0.0.1",
-            port: WEB_PORT,
-            fetch: async (req) => {
-              let pathname = "/";
-              let method = "GET";
-              let query = {};
-              let govde = "";
-              try {
-                const u = new URL(req.url);
-                pathname = u.pathname || "/";
-                method = req.method || "GET";
-                query = Object.fromEntries(u.searchParams.entries());
-                if (method === "POST") {
-                  try {
-                    govde = await req.text();
-                  } catch {}
-                }
-              } catch {}
-              const yanit = await istekKarsila(method, pathname, query, govde);
-              try { await logSatir(`${new Date().toISOString()} ${method} ${pathname} ${yanit.status}`); } catch {}
-              return new Response(yanit.body, {
-                status: yanit.status,
-                headers: { "Content-Type": yanit.contentType || "application/json" },
-              });
-            },
-          });
-          baglanti = "Bun.serve";
+          if (k != null && typeof k.karsila === "function") {
+            const yanit = await k.karsila(method, pathname, query, govde);
+            try {
+              if (typeof k.logSatir === "function")
+                await k.logSatir(`${new Date().toISOString()} ${method} ${pathname} ${yanit.status}`);
+            } catch {}
+            return yanit;
+          }
         } catch (err) {
-          sunucu = null;
-          try { await logSatir(`${new Date().toISOString()} bind hata (Bun.serve): ${err?.code ?? ""} ${hataTemizle(err)}`); } catch {}
+          sonHata = err;
         }
       }
-    } catch (err) {
-      sunucu = null;
-      try { await logSatir(`${new Date().toISOString()} bind hata (Bun.serve): ${hataTemizle(err)}`); } catch {}
-    }
-    if (sunucu == null) {
+      return {
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: hataTemizle(sonHata ?? new Error("isleyici yok")) }),
+      };
+    };
+    const sunucuyuDurdur = () => {
+      const s = PAYLASIM.sunucu;
+      PAYLASIM.sunucu = null;
+      PAYLASIM.baglanti = "";
+      PAYLASIM.port = 0;
+      try { if (s != null && typeof s.close === "function") s.close(); } catch {}
+      try { if (s != null && typeof s.stop === "function") s.stop(); } catch {}
+    };
+    // Bind denemeleri: once Bun.serve, sonra node:http. Basarida {sunucu, baglanti},
+    // basarisizlikta kod dondurur (EADDRINUSE ayrimi icin).
+    const bunBind = () => {
+      try {
+        if (typeof globalThis.Bun?.serve !== "function") return { sunucu: null, baglanti: "", kod: "yok" };
+        const s = globalThis.Bun.serve({
+          hostname: "127.0.0.1",
+          port: WEB_PORT,
+          fetch: async (req) => {
+            let pathname = "/";
+            let method = "GET";
+            let query = {};
+            let govde = "";
+            try {
+              const u = new URL(req.url);
+              pathname = u.pathname || "/";
+              method = req.method || "GET";
+              query = Object.fromEntries(u.searchParams.entries());
+              if (method === "POST") {
+                try { govde = await req.text(); } catch {}
+              }
+            } catch {}
+            const yanit = await istekIsle(method, pathname, query, govde);
+            return new Response(yanit.body, {
+              status: yanit.status,
+              headers: { "Content-Type": yanit.contentType || "application/json" },
+            });
+          },
+        });
+        return { sunucu: s, baglanti: "Bun.serve", kod: "" };
+      } catch (err) {
+        return { sunucu: null, baglanti: "", kod: err?.code ?? "hata", hata: err };
+      }
+    };
+    const nodeBind = async () => {
       try {
         const http = await import("node:http");
         const srv = http.createServer((req, res) => {
@@ -1441,8 +1897,7 @@ async function setup(ctx) {
                 });
               } catch {}
             }
-            const yanit = await istekKarsila(method, pathname, query, govde);
-            try { await logSatir(`${new Date().toISOString()} ${method} ${pathname} ${yanit.status}`); } catch {}
+            const yanit = await istekIsle(method, pathname, query, govde);
             res.writeHead(yanit.status, { "Content-Type": yanit.contentType || "application/json" });
             res.end(yanit.body);
           })().catch((err) => {
@@ -1465,20 +1920,78 @@ async function setup(ctx) {
           srv.once("listening", onDinle);
           srv.listen(WEB_PORT, "127.0.0.1");
         });
-        sunucu = srv;
-        baglanti = "node:http";
+        return { sunucu: srv, baglanti: "node:http", kod: "" };
       } catch (err) {
-        sunucu = null;
-        try { await logSatir(`${new Date().toISOString()} bind hata (node:http): ${err?.code ?? ""} ${hataTemizle(err)}`); } catch {}
+        return { sunucu: null, baglanti: "", kod: err?.code ?? "hata", hata: err };
+      }
+    };
+    let sunucu = null;
+    let baglanti = "";
+    let paylasildi = false;
+    // 1) Ayni surecte daha once bind edilmis dinleyici varsa onu PAYLAS (yeni bind denemesi yok).
+    try {
+      if (PAYLASIM.sunucu != null) {
+        sunucu = PAYLASIM.sunucu;
+        baglanti = PAYLASIM.baglanti;
+        paylasildi = true;
+      }
+    } catch {}
+    // 2) Yoksa bind et.
+    let bindKodu = "";
+    if (sunucu == null) {
+      const b = bunBind();
+      sunucu = b.sunucu;
+      baglanti = b.baglanti;
+      bindKodu = b.kod;
+      if (b.sunucu == null && b.kod !== "yok") {
+        try { await logSatir(`${new Date().toISOString()} bind hata (Bun.serve): ${b.kod} ${hataTemizle(b.hata)}`); } catch {}
+      }
+      if (sunucu == null) {
+        const n = await nodeBind();
+        sunucu = n.sunucu;
+        baglanti = n.baglanti;
+        bindKodu = n.kod || bindKodu;
+        if (n.sunucu == null) {
+          try { await logSatir(`${new Date().toISOString()} bind hata (node:http): ${n.kod} ${hataTemizle(n.hata)}`); } catch {}
+        }
       }
     }
     if (sunucu != null) {
-      try { await logSatir(`${new Date().toISOString()} web dinliyor ${baglanti} 127.0.0.1:${WEB_PORT}`); } catch {}
-      try { console.log(`[model-router] web http 127.0.0.1:${WEB_PORT} (${baglanti})`); } catch {}
+      if (paylasildi) {
+        try { await logSatir(`${new Date().toISOString()} web paylasildi ${baglanti} 127.0.0.1:${PAYLASIM.port || WEB_PORT}`); } catch {}
+      } else {
+        try {
+          PAYLASIM.sunucu = sunucu;
+          PAYLASIM.baglanti = baglanti;
+          PAYLASIM.port = WEB_PORT;
+        } catch {}
+        try { await logSatir(`${new Date().toISOString()} web dinliyor ${baglanti} 127.0.0.1:${WEB_PORT}`); } catch {}
+        try { console.log(`[model-router] web http 127.0.0.1:${WEB_PORT} (${baglanti})`); } catch {}
+      }
+      // Refcount: her setup bir sahiplik tutar; son sahip birakinca dinleyici kapanir.
+      // Boylece OpenCode eski instance'i dispose ettiginde yeni instance'in portu OLMEZ.
+      try {
+        PAYLASIM.sahip = (Number(PAYLASIM.sahip) || 0) + 1;
+      } catch {}
+      let birakildi = false;
       track(() => {
-        try { if (typeof sunucu.close === "function") sunucu.close(); } catch {}
-        try { if (typeof sunucu.stop === "function") sunucu.stop(); } catch {}
+        if (birakildi) return;
+        birakildi = true;
+        try {
+          PAYLASIM.sahip = Math.max(0, (Number(PAYLASIM.sahip) || 0) - 1);
+          if (PAYLASIM.sahip > 0) return;
+        } catch {}
+        sunucuyuDurdur();
       });
+    } else if (bindKodu === "EADDRINUSE") {
+      // Port baska bir surecte (ayri opencode penceresi veya artik dev-server). Sessiz kalma:
+      // ayni adresi baska bir model-router sunucusu mu tutuyor, ayirt edici tek satir birak.
+      try {
+        await logSatir(
+          `${new Date().toISOString()} port ${WEB_PORT} baska bir surecte (EADDRINUSE);` +
+            " bu surecte arayuz yok. Cift opencode penceresini kapatin veya MODEL_ROUTER_PORT ayarlayin."
+        );
+      } catch {}
     }
   } catch { /* probe asla setup'u devirmez */ }
 

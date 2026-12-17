@@ -50,10 +50,10 @@ writeFileSync(
   "utf8"
 );
 
-// 12 ajan + mevcut atamalar (ikisi bos -> current null).
+// 13 ajan + mevcut atamalar (bazilari bos -> current null; compaction gizli ajani temsil eder).
 const AJANLAR = [
   "orchestrator", "explorer", "librarian", "oracle", "designer", "fixer",
-  "observer", "council", "councillor", "planner", "reviewer", "researcher",
+  "observer", "council", "councillor", "planner", "reviewer", "researcher", "compaction",
 ];
 const MEVCUT = {
   orchestrator: "mock-a/old-model",
@@ -76,27 +76,72 @@ const MODELLER = [
   { providerID: "mock-b", id: "fix", name: "Mock Fix" },
 ];
 
+const modelRef = (s) => {
+  if (s == null) return undefined;
+  if (typeof s === "object") return s;
+  const i = s.indexOf("/");
+  if (i < 1) return undefined;
+  return { providerID: s.slice(0, i), id: s.slice(i + 1) };
+};
+const ajanKayit = new Map(
+  AJANLAR.map((id) => [id, { id, name: id, mode: "all", hidden: false, permissions: [], ...(MEVCUT[id] ? { model: modelRef(MEVCUT[id]) } : {}) }])
+);
+const ajanTransformlari = [];
+const ajanEditor = {
+  list: () => [...ajanKayit.values()].map((a) => structuredClone(a)),
+  get: (id) => (ajanKayit.has(id) ? structuredClone(ajanKayit.get(id)) : undefined),
+  update: (id, fn) => {
+    if (!ajanKayit.has(id)) return;
+    const d = structuredClone(ajanKayit.get(id));
+    fn(d);
+    ajanKayit.set(id, d);
+  },
+  remove: (id) => ajanKayit.delete(id),
+  default: () => {},
+};
+
 let reloadCagrildi = false;
+const hooks = new Map();
+const switchCagrilari = [];
+let komutTanimi = null;
+let promptMetni = "";
 const ctx = {
   agent: {
-    transform: async (fn) =>
-      fn({
-        list: async () => AJANLAR.map((id) => ({ id })),
-        get: async (id) => (MEVCUT[id] ? { model: MEVCUT[id] } : {}),
-      }),
+    list: async () => ({ location: {}, data: [...ajanKayit.values()].map((a) => structuredClone(a)) }),
+    get: async ({ agentID }) => ({ location: {}, data: structuredClone(ajanKayit.get(agentID)) }),
+    transform: async (fn) => {
+      fn(ajanEditor);
+      ajanTransformlari.push(fn);
+      return { dispose: async () => {} };
+    },
     reload: async () => {
       reloadCagrildi = true;
+      for (const fn of ajanTransformlari) fn(ajanEditor);
     },
   },
   command: {
-    transform: async (fn) => fn({ add: () => ({ dispose() {} }) }),
+    transform: async (fn) => {
+      fn({ add: (def) => { komutTanimi = def; } });
+      return { dispose: async () => {} };
+    },
   },
   session: {
-    hook: async () => () => {},
+    hook: async (name, cb) => {
+      if (!hooks.has(name)) hooks.set(name, []);
+      hooks.get(name).push(cb);
+      return { dispose: async () => {} };
+    },
+    switchModel: async (input) => { switchCagrilari.push(input); },
+    prompt: async (input) => { promptMetni = input?.text || ""; },
   },
   model: {
-    list: async () => MODELLER,
+    list: async () => ({
+      location: {},
+      data: MODELLER.map((m) => ({ ...m, modelID: m.id, enabled: true, status: "active", time: { released: Date.now() } })),
+    }),
   },
+  provider: { list: async () => ({ location: {}, data: [{ id: "mock-a" }, { id: "mock-b" }] }) },
+  plugin: { list: async () => ({ location: {}, data: [{ id: "oh-my-opencode-slim", source: { type: "package", target: "oh-my-opencode-slim" }, state: { status: "active" } }] }) },
 };
 
 const taban = `http://127.0.0.1:${PORT}`;
@@ -168,7 +213,7 @@ try {
       orchestrator: { primary: "mock-a/team/model-x", secondary: "mock-b/think", tertiary: null },
       librarian: { primary: "mock-a/m1", secondary: null, tertiary: null },
       explorer: { primary: "mock-b/scout", secondary: null, tertiary: null },
-      compaction: { primary: "mock-a/m-alpha", secondary: null, tertiary: null },
+      compaction: { primary: "mock-a/m-alpha", secondary: "mock-b/think", tertiary: null },
     },
   };
   const sv = await (
@@ -207,6 +252,30 @@ try {
   console.log('[test] ohmy agents.compaction yok (beklenen): ' + ("compaction" in (ohmySon.agents||{}) ? "HAYIR-VAR" : "TAMAM"));
   console.log('[test] host compaction eklenmedi (beklenen): ' + ("compaction" in (hostSon.agent||{}) ? "HAYIR-VAR" : "TAMAM"));
   console.log('[test] apply agents listesi compaction iceriyor mu: ' + ((ap.agents||[]).includes('compaction') ? 'HAYIR-VAR' : 'TAMAM'));
+  console.log(`[test] runtimeApplied (compaction dahil): ${ap.runtimeApplied?.includes("compaction") ? "TAMAM" : "HATA-" + kisa(ap.runtimeApplied, 120)}`);
+  const compState = (await (await fetch(`${taban}/api/state`)).json()).agents?.find((a) => a.id === "compaction");
+  console.log(`[test] compaction runtime modeli: ${compState?.current} (beklenen mock-a/m-alpha)`);
+
+  // 5b) /model-router komutu 2.6.x model.list'ten secenek uretir
+  if (typeof komutTanimi?.execute === "function") {
+    await komutTanimi.execute({ sessionID: "dev-cmd", prompt: { text: "/model-router" }, delivery: "steer" });
+    console.log(`[test] /model-router secenek listesi: ${promptMetni.includes("mock-a/m-alpha") ? "TAMAM" : "HATA-yok"}`);
+  } else {
+    console.log("[test] /model-router komutu kayitli degil: HATA");
+  }
+
+  // 5c) retry fallback: oh-my'nin yonetmedigi compaction icin router switch eder
+  const retryEv = {
+    sessionID: "dev-retry",
+    agent: "compaction",
+    model: { providerID: "mock-a", id: "m-alpha" },
+    error: { type: "provider.rate-limit", status: 429, message: "429" },
+    attempt: 1,
+    decision: { retry: false },
+  };
+  for (const cb of hooks.get("retry") || []) await cb(retryEv);
+  const sc = switchCagrilari.at(-1);
+  console.log(`[test] retry fallback: ${retryEv.decision?.retry === true && sc?.model?.providerID === "mock-b" && sc?.model?.id === "think" ? "TAMAM" : "HATA-" + kisa({ decision: retryEv.decision, switch: sc }, 140)}`);
 
   // 6) apply regex dususu: host'a yorum ekle (JSON.parse basarisiz) ve tekrar uygula
   writeFileSync(hostYolu, `{\n  // yorum: regex dususu testi\n  "agent": {\n    "orchestrator": {\n      "model": "mock-a/old-model"\n    }\n  }\n}\n`, "utf8");

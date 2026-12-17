@@ -459,9 +459,12 @@ async function onApply() {
       return;
     }
     const names = Array.isArray(data.agents) ? data.agents : [];
-    let msg = names.length > 0 ? `Uygulandı (${names.length} ajan).` : 'Uygulandı.';
+    const runtime = Array.isArray(data.runtimeApplied) ? data.runtimeApplied : [];
+    const appliedAgents = new Set([...names, ...runtime]);
+    const count = appliedAgents.size;
+    let msg = count > 0 ? `Uygulandı (${count} ajan).` : 'Uygulandı.';
     if (data.reload && data.reload !== 'ok') {
-      msg += ' Etkili olması için opencode\u2019u yeniden başlatın.';
+      msg += ' Ajanlar canlı yenilenemedi; /reload deneyin.';
     }
     toast('ok', msg, 6000);
     // sunucu current değerlerini döndürmüyor; tazele ki "şu an etkin" güncellensin

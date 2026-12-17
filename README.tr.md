@@ -8,13 +8,14 @@
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)
 ![Sıfır bağımlılık](https://img.shields.io/badge/bağımlılık-0-4cc38a.svg)
 ![OpenCode v2.x eklentisi](https://img.shields.io/badge/OpenCode-v2.x_eklentisi-6e7681.svg)
+[![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.4.0-4cc38a.svg)](https://github.com/sertdisk/OpenCode-Model-Router/releases)
 ![OMO-Slim uyumlu](https://img.shields.io/badge/uyumlu-oh--my--opencode--slim-4cc38a.svg)
 
 **Her OpenCode ajanına birincil, ikincil ve üçüncül model tanımlayın — yönetmek için de yerel bir web arayüzü.**
 
-**[oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) (OMO-Slim) için birinci sınıf destek:** zincirler yerel `agents.<ajan>.model` dizileri olarak yazılır ve OMO-Slim'in kendi yedekleme motoru onları devralır.
+**[oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) (OMO-Slim) için birinci sınıf destek:** zincirler yerel `agents.<ajan>.model` dizileri olarak yazılır ve OMO-Slim'in kendi yedekleme motoru onları devralır. OMO-Slim'in yönetmediği ajanlarda (ve düz OpenCode kurulumlarında), yönlendiricinin kendi retry hook'u oturumu zincirin sıradaki basamağına geçirir.
 
-**OpenCode v2.x için geliştirildi** — OpenCode V2 eklenti API'sini kullanır.
+**OpenCode v2.x (2.6.1+) için geliştirildi** — OpenCode V2 eklenti API'sini (`agent.list`, `model.list`, `agent.transform`, `session.hook("retry")`) kullanır.
 
 Config dosyalarını elle düzenlemeyi bırakın. Kurulumunuzda gerçekten bulunan modelleri seçin,
 yanıt vermeyene karşı zincirleyin ve tek tıkla uygulayın.
@@ -48,10 +49,11 @@ Zincirler **tek bir JSON state dosyasında** yaşar. Web arayüzü bu dosyayı o
 
 | | |
 |---|---|
-| **Ajan kapsamı** | OpenCode'un tanıdığı tüm ajanlar: `orchestrator`, `explorer`, `librarian`, `oracle`, `designer`, `fixer`, `observer`, `build`, `plan` ve tanımladığınız özel ajanlar. |
-| **Önce oh-my-opencode-slim** | oh-my eklentisi algılanırsa zincirler yerel `agents.<ajan>.model` dizileri olarak yazılır — yedeklemeyi oh-my'nin kendi motoru üstlenir. Aksi halde zincirler ana `opencode.jsonc` dosyasına yazılır. |
+| **Ajan kapsamı** | OpenCode'un tanıdığı tüm ajanlar: `orchestrator`, `explorer`, `librarian`, `oracle`, `designer`, `fixer`, `observer`, `build`, `plan`, gizli bakım ajanları (`compaction`, `summary`, `title`) ve tanımladığınız özel alt ajanlar. Uygula, birincil modelleri `ctx.agent.transform` ile atar; config bloğu olmayan ajanlar da kapsanır. |
+| **Önce oh-my-opencode-slim** | oh-my eklentisi algılanırsa zincirler yerel `agents.<ajan>.model` dizileri olarak yazılır — yedeklemeyi oh-my'nin kendi motoru üstlenir. Aksi halde zincirler ana `opencode.jsonc` dosyasına (`agents` ya da eski `agent` blokları) yazılır. |
+| **Yerleşik fallback** | oh-my'nin yönetmediği ajanlarda (ve düz OpenCode'da) bir `session.hook("retry")` işleyicisi state zincirini okur, `session.switchModel` ile sıradaki adıma geçirir ve başarısız isteği yeniden kuyruğa alır — `birincil → ikincil → üçüncül`. |
 | **Variant koruması** | Reasoning variant'lı modeller (`max`, `xhigh` gibi) kaydet/uygula döngülerinde variant'ını korur. |
-| **Görünürlük-farkındalıklı seçici** | Model listesi, masaüstü uygulamanızın *görünür/etkin* model kümesini yansıtır — doğrudan ayarlar deposundan okunur. |
+| **Görünürlük-farkındalıklı seçici** | Model listesi, OpenCode seçicisinin `visible()` kuralının birebir aynısıdır: Ayarlar > Modeller girdileri (`show/hide`) + "son 6 ayda yayınlananlar görünür, daha eski girdisizler varsayılan gizli"; her istekte taze okunur. |
 | **Terminal alternatifi** | Klavyeden ayrılmayanlar için: `/model-router` komutu aynı seçim akışını etkileşimli sorularla yürütür. |
 | **Varsayılan olarak güvenli** | Uygula hiçbir zaman yeni config anahtarı icat etmez, preset bloklarına dokunmaz ve düzenlediği her dosyanın yanına yedek bırakır. |
 
@@ -59,7 +61,7 @@ Zincirler **tek bir JSON state dosyasında** yaşar. Web arayüzü bu dosyayı o
 
 ### Gereksinimler
 
-- **OpenCode masaüstü uygulaması v2.x** — [opencode.ai](https://opencode.ai) (eklenti, OpenCode V2 eklenti API'sini kullanır)
+- **OpenCode masaüstü uygulaması v2.x (2.6.1+)** — [opencode.ai](https://opencode.ai) (eklenti, OpenCode V2 eklenti API'sini kullanır)
 - **Windows** (kurulum betiği Windows yollarına göre; macOS/Linux'ta dosyaları elle kopyalayın — bkz. [Yapılandırma](#yapılandırma))
 - İsteğe bağlı ama önerilir: **oh-my-opencode-slim** eklentisi
 
@@ -78,7 +80,7 @@ Betik iki şeyi kopyalar:
 | `src\model-router.js` | `~\.config\opencode\plugins\model-router.js` |
 | `web\` | `~\.config\opencode\model-router-web\` |
 
-Eklentinin yüklenmesi için **OpenCode'u yeniden başlatın**.
+OpenCode yerel eklenti dosyası değişince eklentiyi otomatik yeniden yükler (gerekirse `/reload`; config değişiklikleri için yeniden başlatma gerekmez).
 
 ### İlk kullanım
 
@@ -120,10 +122,10 @@ Zincir basamakları tam üçlüye göre ayrıştırılır — `deepseek/deepseek
 
 | Algılanan kurulum | Nereye yazılır | Yedeklemeyi kim yapar |
 |---|---|---|
-| **oh-my-opencode-slim** var | `oh-my-opencode-slim.json` → `agents.<ajan>.model` (dizi) | oh-my'nin yerel zincir-yedekleme motoru |
-| Düz OpenCode | `opencode.jsonc` → mevcut `agent.<ajan>.model` kayıtları | Yalnızca birincil model (host config) |
+| **oh-my-opencode-slim** var | `oh-my-opencode-slim.json` → `agents.<ajan>.model` (dizi) | oh-my ajanlarında oh-my'nin yerel zincir-yedekleme motoru; diğer ajanlarda router retry hook'u |
+| Düz OpenCode | `opencode.jsonc` → mevcut `agents.<ajan>.model` (ya da eski `agent.<ajan>.model`) kayıtları | Router retry hook'u (`session.hook("retry")` + `session.switchModel`) state zinciriyle |
 
-Host config güncellemeleri yalnızca `opencode.jsonc` içinde **zaten var olan** ajanlara dokunur — yönlendirici arkanızdan yeni anahtar eklemez.
+Her Uygula'da (ve eklenti açılışında) state zincirindeki birincil modeller ayrıca `ctx.agent.transform` ile OpenCode'un bildirdiği **tüm** ajanlara uygulanır — config kaydı olmayan alt ajanlar ve gizli bakım ajanları dahil. Host config dosya güncellemeleri yine yalnızca `opencode.jsonc` içinde **zaten var olan** ajanlara dokunur — yönlendirici arkanızdan yeni config anahtarı eklemez.
 
 ## Yapılandırma
 
@@ -187,7 +189,7 @@ Yerel sunucu küçük bir JSON API sunar (script'ler için kullanışlı):
 bun tools/dev-server.mjs
 ```
 
-Eklentiyi mock bağlamla (12 ajan, örnek modeller) bağımsız çalıştırır, `state → save → apply` tam self-testini **yalnızca geçici dosyalar üzerinde** koşar — gerçek yapılandırmanıza asla dokunulmaz — sonra elle test için sunucuyu açık tutar.
+Eklentiyi mock OpenCode 2.6.x bağlamıyla (13 ajan, örnek modeller) bağımsız çalıştırır, `state → save → apply` tam self-testini **yalnızca geçici dosyalar üzerinde** koşar — gerçek yapılandırmanıza asla dokunulmaz — sonra elle test için sunucuyu açık tutar.
 
 Sözdizimi kontrolü:
 
@@ -196,15 +198,31 @@ node --check src/model-router.js
 node --check tools/dev-server.mjs
 ```
 
+Eklenti reload regresyon testi (dinleyici plugin reload'unda ölmemeli):
+
+```sh
+node tools/reload-test.mjs
+```
+
+OpenCode 2.6.x API uyumluluk + işlev testi (mock 2.6.1 bağlamı, izole geçici dosyalar):
+
+```sh
+node tools/compat-test.mjs
+```
+
 ## Sorun giderme
 
 | Belirti | Çözüm |
 |---|---|
-| Web arayüzüne ulaşılamıyor | OpenCode çalışıyor mu? Sunucu eklentiyle başlar. `~\.config\opencode\model-router-server.log` dosyasına bakın. |
-| Log'da `EADDRINUSE` | 37337 portunu başka bir örnek tutuyor — çift örneği kapatın veya `MODEL_ROUTER_PORT` ayarlayın. |
-| Seçicide model görünmüyor | En az bir sağlayıcının bağlı ve modellerin OpenCode ayarlarında etkin olduğundan emin olun. |
-| Uygula "atlandı" diyor | Bazı ajanlar (`build`, `plan` gibi) oh-my ajanı değildir — yönlendirici onlara bilinçli olarak dokunmaz. |
-| Değişiklikler etkili olmuyor | OpenCode'u yeniden başlatın. oh-my config'ini açılışta okur; host config değişiklikleri reload/restart sonrası etkili olur. |
+| Web arayüzüne ulaşılamıyor | OpenCode çalışıyor mu? Sunucu eklentiyle başlar. `~\.config\opencode\model-router-server.log` dosyasına bakın. Eklenti yeniden yüklendiğinde canlı dinleyici paylaşılır; arayüz erişilebilir kalır. |
+| Log'da `EADDRINUSE` | 37337 portunu başka bir süreç tutuyor (ikinci OpenCode penceresi veya çökmüş bir örnek). Çift örneği kapatın veya `MODEL_ROUTER_PORT` ayarlayın. Bu pencerede arayüz olmaz. |
+| Seçicide model görünmüyor | En az bir sağlayıcının bağlı ve modellerin OpenCode ayarlarında etkin olduğundan emin olun. Ayarlar > Modeller'de gizle/göster değişiklikleri web listesine yeniden başlatmadan yansır; sağlayıcı bağlantısı ve katalog ise açılışta okunur. |
+| Uygula "atlandı" diyor | Bazı ajanlar (`build`, `plan`, gizli bakım ajanları) oh-my ajanı değildir — oh-my config zincirine bilinçli olarak yazılmaz, ancak runtime'da `ctx.agent.transform` ile yine atanır (Uygula yanıtındaki `runtimeApplied`). |
+| Değişiklikler etkili olmuyor | **Kaydet** sonrası **Uygula**'ya basın; yönlendirici `ctx.agent.reload()` çağırır ve Uygula yanıtı `reload` + `runtimeApplied` raporlar. Gerekirse OpenCode içinde `/reload` çalıştırın. |
+
+## Sürüm geçmişi
+
+[CHANGELOG.md](CHANGELOG.md) dosyasına bakın — güncel sürüm: **0.4.0** (OpenCode 2.6.1 uyumluluğu, tüm ajanlara atama, yerleşik retry fallback).
 
 ## Durum ve yol haritası
 
@@ -212,7 +230,8 @@ node --check tools/dev-server.mjs
 - [x] Görünürlük-farkındalıklı model kataloğu (Ayarlar → Modeller'i yansıtır)
 - [x] Variant-korumalı yazımlarla oh-my-opencode-slim entegrasyonu
 - [x] Her uygulamada yedekleme
-- [ ] Oturum içi retry steering (yeniden başlatmadan, hata anında zincirin sıradaki basamağına geçiş)
+- [x] OpenCode 2.6.x eklenti API uyumluluğu (`ctx.agent.list`, `ctx.model.list`, senkron transform'lar, `ctx.plugin.list`)
+- [x] Oturum içi retry steering (yeniden başlatmadan, hata anında zincirin sıradaki basamağına geçiş)
 - [ ] Platformlar arası kurulum betiği
 - [ ] npm paketi yayını
 
