@@ -392,7 +392,9 @@ async function load() {
 
 function setBusy(btn, busy, label) {
   btn.classList.toggle('btn--busy', busy);
-  btn.disabled = busy ? true : btn.disabled;
+  // busy bittiğinde butonu yeniden etkinleştir; false dalında eski disabled
+  // değerini korumak butonu kalıcı olarak kilitli bırakıyordu.
+  btn.disabled = busy;
   if (busy) {
     btn.dataset.label = btn.textContent;
     btn.textContent = label;

@@ -956,7 +956,7 @@ async function setup(ctx) {
       } catch {}
       return 37337;
     })();
-    const SERVER_VERSION = "0.4.0";
+    const SERVER_VERSION = "0.4.1";
     // stateYolu setup basinda tanimli (transform/komut/retry hook da ayni yolu kullanir).
     // Log dosyasi: state dosyasinin kardesi (prod: model-router-server.log).
     // Override yolu farkli biterse ASLA state dosyasinin kendisi olmaz (+ ".server.log").

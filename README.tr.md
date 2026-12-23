@@ -8,7 +8,7 @@
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)
 ![Sıfır bağımlılık](https://img.shields.io/badge/bağımlılık-0-4cc38a.svg)
 ![OpenCode v2.x eklentisi](https://img.shields.io/badge/OpenCode-v2.x_eklentisi-6e7681.svg)
-[![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.4.0-4cc38a.svg)](https://github.com/sertdisk/OpenCode-Model-Router/releases)
+[![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.4.1-4cc38a.svg)](https://github.com/sertdisk/OpenCode-Model-Router/releases)
 ![OMO-Slim uyumlu](https://img.shields.io/badge/uyumlu-oh--my--opencode--slim-4cc38a.svg)
 
 **Her OpenCode ajanına birincil, ikincil ve üçüncül model tanımlayın — yönetmek için de yerel bir web arayüzü.**
@@ -222,7 +222,7 @@ node tools/compat-test.mjs
 
 ## Sürüm geçmişi
 
-[CHANGELOG.md](CHANGELOG.md) dosyasına bakın — güncel sürüm: **0.4.0** (OpenCode 2.6.1 uyumluluğu, tüm ajanlara atama, yerleşik retry fallback).
+[CHANGELOG.md](CHANGELOG.md) dosyasına bakın — güncel sürüm: **0.4.1** (web arayüzü Uygula butonu yeniden etkinleştirme düzeltmesi).
 
 ## Durum ve yol haritası
 

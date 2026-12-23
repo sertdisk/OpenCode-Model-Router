@@ -232,7 +232,7 @@ await new Promise((r) => setTimeout(r, 300));
 try {
   // 1) 2.6.x API: agent.list ({location,data}) + model.list + transform senkron
   const st = await (await fetch(`${taban}/api/state`)).json();
-  kontrol("GET /api/state 200 + ok", st.ok === true && st.server?.version === "0.4.0");
+  kontrol("GET /api/state 200 + ok", st.ok === true && st.server?.version === "0.4.1");
   kontrol("agent.list'ten 12 ajan", Array.isArray(st.agents) && st.agents.length === 12, `agents=${st.agents?.length}`);
   const ork = st.agents.find((a) => a.id === "orchestrator");
   kontrol("agent.current model objesinden okunuyor", ork?.current === "mock-a/m-alpha", `current=${ork?.current}`);

@@ -8,7 +8,7 @@
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)
 ![Zero dependencies](https://img.shields.io/badge/dependencies-0-4cc38a.svg)
 ![OpenCode v2.x plugin](https://img.shields.io/badge/OpenCode-v2.x_plugin-6e7681.svg)
-[![Version](https://img.shields.io/badge/version-0.4.0-4cc38a.svg)](https://github.com/sertdisk/OpenCode-Model-Router/releases)
+[![Version](https://img.shields.io/badge/version-0.4.1-4cc38a.svg)](https://github.com/sertdisk/OpenCode-Model-Router/releases)
 ![Works with OMO-Slim](https://img.shields.io/badge/works%20with-oh--my--opencode--slim-4cc38a.svg)
 
 **Give every OpenCode agent a primary, secondary, and tertiary model — and a local web UI to manage them.**
@@ -222,7 +222,7 @@ node tools/compat-test.mjs
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) — current release: **0.4.0** (OpenCode 2.6.1 compatibility, universal agent assignment, built-in retry fallback).
+See [CHANGELOG.md](CHANGELOG.md) — current release: **0.4.1** (web UI Apply button re-enable fix).
 
 ## Status & roadmap
 

@@ -2,6 +2,11 @@
 
 All notable changes to OpenCode Model Router are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- Web UI **Apply** (`Uygula`) button no longer stays permanently disabled after its first use: `setBusy()` now clears the `disabled` flag when the request finishes instead of preserving the busy-state value. Previously applying once locked the button until a page reload, so saved chain changes could not be applied from the UI.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
